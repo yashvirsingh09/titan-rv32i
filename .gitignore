@@ -1,0 +1,27 @@
+# Simulation binaries and dump traces
+*.vvp
+*.vcd
+*.vpd
+*.fsdb
+*.wlf
+
+# EDA / Tool logs and temporary outputs
+*.log
+*.jou
+*.pb
+*.key
+build/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
