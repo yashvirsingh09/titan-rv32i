@@ -30,7 +30,7 @@ $(SIM_OUT): $(PKG) $(RTL) $(TB)
 
 sim: $(SIM_OUT)
 	@echo "==> Running cycle-accurate simulation for test: $(TEST)..."
-	$(VVP) $(SIM_OUT) +HEX_FILE=$(HEX) +VCD_FILE=$(VCD_OUT)
+	$(VVP) $(SIM_OUT) +HEX_FILE=$(HEX) +VCD_FILE=$(VCD_OUT) +TEST=$(TEST)
 
 wave: $(VCD_OUT)
 	@echo "==> Launching GTKWave on $(VCD_OUT)..."

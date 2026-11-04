@@ -42,7 +42,14 @@ module decode_stage (
     assign rs2         = instr[24:20];
     assign funct7      = instr[31:25];
     assign mem_funct3  = funct3;
-    assign branch_type = branch_type_e'(funct3);
+
+    always_comb begin
+        if (opcode == OPCODE_BRANCH) begin
+            branch_type = branch_type_e'(funct3);
+        end else begin
+            branch_type = BR_BEQ;
+        end
+    end
 
     // ==========================================================================
     // Immediate Generation (I, S, B, U, J formats)
@@ -51,7 +58,8 @@ module decode_stage (
         case (opcode)
             OPCODE_OP_IMM,
             OPCODE_LOAD,
-            OPCODE_JALR: begin
+            OPCODE_JALR,
+            OPCODE_FENCE: begin
                 imm = {{20{instr[31]}}, instr[31:20]};
             end
 
@@ -214,6 +222,26 @@ module decode_stage (
                 is_jalr   = 1'b1;
                 wb_sel    = WB_SEL_PC4;
                 uses_rs1  = 1'b1;
+                uses_rs2  = 1'b0;
+            end
+
+            OPCODE_FENCE: begin // Memory Ordering Fence (treated as NOP in single-issue in-order core)
+                reg_write = 1'b0;
+                alu_src_a = 1'b0;
+                alu_src_b = 1'b0;
+                mem_read  = 1'b0;
+                mem_write = 1'b0;
+                uses_rs1  = 1'b0;
+                uses_rs2  = 1'b0;
+            end
+
+            OPCODE_SYSTEM: begin // System Environment Call / Break (treated as NOP)
+                reg_write = 1'b0;
+                alu_src_a = 1'b0;
+                alu_src_b = 1'b0;
+                mem_read  = 1'b0;
+                mem_write = 1'b0;
+                uses_rs1  = 1'b0;
                 uses_rs2  = 1'b0;
             end
 

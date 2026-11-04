@@ -55,7 +55,27 @@ module id_ex_reg (
 );
 
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n || flush) begin
+        if (!rst_n) begin
+            ex_pc          <= 32'd0;
+            ex_rs1_data    <= 32'd0;
+            ex_rs2_data    <= 32'd0;
+            ex_imm         <= 32'd0;
+            ex_rs1         <= 5'd0;
+            ex_rs2         <= 5'd0;
+            ex_rd          <= 5'd0;
+            ex_alu_ctrl    <= ALU_ADD;
+            ex_alu_src_a   <= 1'b0;
+            ex_alu_src_b   <= 1'b0;
+            ex_reg_write   <= 1'b0;
+            ex_mem_read    <= 1'b0;
+            ex_mem_write   <= 1'b0;
+            ex_wb_sel      <= WB_SEL_ALU;
+            ex_is_branch   <= 1'b0;
+            ex_is_jal      <= 1'b0;
+            ex_is_jalr     <= 1'b0;
+            ex_branch_type <= BR_BEQ;
+            ex_mem_funct3  <= 3'd0;
+        end else if (flush) begin
             ex_pc          <= 32'd0;
             ex_rs1_data    <= 32'd0;
             ex_rs2_data    <= 32'd0;

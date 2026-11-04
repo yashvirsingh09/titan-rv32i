@@ -22,6 +22,7 @@ package rv32i_pkg;
         OPCODE_BRANCH   = 7'b1100011, // B-Type: beq, bne, blt, bge, bltu, bgeu
         OPCODE_LOAD     = 7'b0000011, // I-Type: lb, lh, lw, lbu, lhu
         OPCODE_STORE    = 7'b0100011, // S-Type: sb, sh, sw
+        OPCODE_FENCE    = 7'b0001111, // I-Type: fence, fence.i
         OPCODE_SYSTEM   = 7'b1110011  // E-Break / E-Call / CSR
     } opcode_e;
 

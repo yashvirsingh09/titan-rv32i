@@ -46,7 +46,7 @@ Write-Host "[1/2] Compiling SystemVerilog RTL with iverilog..." -ForegroundColor
 
 # 2. Execute simulation with vvp
 Write-Host "[2/2] Running cycle-accurate simulation with vvp..." -ForegroundColor Green
-& $vvp $SimOut "+HEX_FILE=$HexPath" "+VCD_FILE=$Root\waveform.vcd"
+& $vvp $SimOut "+HEX_FILE=$HexPath" "+VCD_FILE=$Root\waveform.vcd" "+TEST=$Test"
 
 Write-Host "`n[SUCCESS] Simulation completed. Waveform generated at: $Root\waveform.vcd" -ForegroundColor Cyan
 Write-Host "To view waveforms in GTKWave, run: .\scripts\view_wave.ps1" -ForegroundColor Yellow
