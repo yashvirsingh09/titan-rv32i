@@ -1,0 +1,76 @@
+[*]
+[*] GTKWave Analyzer v3.3
+[*]
+[dumpfile] "waveform.vcd"
+[savefile] "waveform.gtkw"
+[timestart] 50000
+[size] 1920 1080
+[pos] -1 -1
+*-24.000000 65000 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+[treeopen] tb_rv32i_core.
+[treeopen] tb_rv32i_core.u_core.
+@28
+tb_rv32i_core.clk
+tb_rv32i_core.rst_n
+@c00022
+[color] 3
+tb_rv32i_core.u_core.if_pc[31:0]
+@1401200
+-Fetch Stage (IF)
+@22
+tb_rv32i_core.u_core.if_pc[31:0]
+tb_rv32i_core.u_core.imem_rdata[31:0]
+@1000200
+-Decode Stage (ID)
+@22
+tb_rv32i_core.u_core.id_pc[31:0]
+tb_rv32i_core.u_core.id_instr[31:0]
+tb_rv32i_core.u_core.id_rs1[4:0]
+tb_rv32i_core.u_core.id_rs2[4:0]
+tb_rv32i_core.u_core.id_rd[4:0]
+@1000200
+-Execute Stage (EX)
+@22
+tb_rv32i_core.u_core.ex_pc[31:0]
+tb_rv32i_core.u_core.ex_alu_result[31:0]
+@28
+tb_rv32i_core.u_core.forward_a[1:0]
+tb_rv32i_core.u_core.forward_b[1:0]
+tb_rv32i_core.u_core.branch_taken
+@22
+tb_rv32i_core.u_core.branch_target[31:0]
+@1000200
+-Hazard Control Unit
+@28
+[color] 2
+tb_rv32i_core.u_core.pc_stall
+[color] 2
+tb_rv32i_core.u_core.if_id_stall
+[color] 1
+tb_rv32i_core.u_core.id_ex_flush
+[color] 1
+tb_rv32i_core.u_core.if_id_flush
+@1000200
+-Memory Stage (MEM)
+@22
+tb_rv32i_core.u_core.mem_pc[31:0]
+tb_rv32i_core.u_core.dmem_addr[31:0]
+tb_rv32i_core.u_core.dmem_wdata[31:0]
+tb_rv32i_core.u_core.dmem_rdata[31:0]
+@28
+tb_rv32i_core.u_core.mem_mem_write
+tb_rv32i_core.u_core.mem_mem_read
+@1000200
+-Writeback & Retirement (WB)
+@28
+[color] 3
+tb_rv32i_core.debug_wb_wen
+@22
+[color] 3
+tb_rv32i_core.debug_wb_pc[31:0]
+[color] 3
+tb_rv32i_core.debug_wb_rd[4:0]
+[color] 3
+tb_rv32i_core.debug_wb_data[31:0]
+[pattern_trace] 1
+[pattern_trace] 0

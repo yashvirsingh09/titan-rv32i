@@ -34,7 +34,7 @@ sim: $(SIM_OUT)
 
 wave: $(VCD_OUT)
 	@echo "==> Launching GTKWave on $(VCD_OUT)..."
-	$(WAVE) $(VCD_OUT) &
+	$(WAVE) $(VCD_OUT) waveform.gtkw &
 
 clean:
 	@rm -f $(SIM_OUT) $(VCD_OUT) *.log

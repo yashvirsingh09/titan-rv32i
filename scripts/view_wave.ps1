@@ -18,5 +18,8 @@ if (-not $gtkwave) {
     exit 1
 }
 
+$GtkwPath = "$Root\waveform.gtkw"
+$args = if (Test-Path $GtkwPath) { "`"$WavePath`" `"$GtkwPath`"" } else { "`"$WavePath`"" }
+
 Write-Host "Opening GTKWave with $WavePath..." -ForegroundColor Green
-Start-Process $gtkwave -ArgumentList "`"$WavePath`""
+Start-Process $gtkwave -ArgumentList $args
