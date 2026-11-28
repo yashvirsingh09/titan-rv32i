@@ -1,181 +1,124 @@
-# Titan-RV32I: 5-Stage Pipelined RISC-V Processor Core
+# Titan-RV32I: 5-Stage Pipelined RV32I + Zicsr RISC-V SoC
 
-A synthesizable, modular 5-stage pipelined 32-bit RISC-V (RV32I) processor core implemented in SystemVerilog (IEEE 1800-2012). Features hardware data hazard mitigation with operand forwarding, load-use interlock detection, dynamic branch resolution, and byte/halfword memory masking.
+[![HDL - SystemVerilog](https://img.shields.io/badge/HDL-SystemVerilog%20(IEEE%201800--2012)-blue.svg)](#)
+[![ISA - RV32I + Zicsr](https://img.shields.io/badge/ISA-RISC--V%20RV32I%20%2B%20Zicsr-orange.svg)](#)
+[![Sim - Icarus Verilog 12](https://img.shields.io/badge/Sim-Icarus%20Verilog%2012.0%20%7C%20GTKWave-green.svg)](#)
+
+A synthesizable **5-stage in-order pipelined RISC-V (`RV32I` + `Zicsr` + Machine-Mode Traps)** processor and System-on-Chip (`titan_soc`) implemented in IEEE 1800-2012 SystemVerilog, paired with a self-checking SoC testbench, UART serial receiver monitor, and differential verification against a Golden Python Reference ISS.
 
 ---
 
 ## Architecture Overview
 
-```text
-                                  TITAN-RV32I PIPELINE
-   +---------+      +---------+      +---------+      +---------+      +---------+
--->| IF: PC  |----->| ID: Dec |----->| EX: ALU |----->| MEM: D$ |----->| WB: Reg |--->
-   +----+----+      +----+----+      +----+----+      +----+----+      +---------+
-        |                ^                |                |
-        |                |                +--------+-------+
-        |         [Hazard Unit]                    |
-        +-------- (Stall/Flush) <------------------+ [Forwarding]
+```mermaid
+flowchart LR
+    IF["IF: Fetch PC<br/>(Registered IMem Addr)"] --> IFID["IF/ID + Valid Gate<br/>(Sync IMem Read)"]
+    IFID --> ID["ID: Strict RV32I+Zicsr Decode<br/>& 32x32 RegFile (WB Write-Through)"]
+    ID --> IDEX["ID/EX<br/>Pipeline Reg"]
+    IDEX --> EX["EX: ALU, Branch Eval,<br/>CSR/Trap Unit & DMem Req"]
+    EX --> EXMEM["EX/MEM<br/>Pipeline Reg"]
+    EXMEM --> MEM["MEM: Load Masking<br/>(LB/LH/LW/LBU/LHU)"]
+    MEM --> MEMWB["MEM/WB<br/>Pipeline Reg"]
+    MEMWB --> WB["WB: Reg Writeback<br/>& minstret Retire"]
+
+    EXMEM -.->|"FWD_MEM (!MemRead)"| EX
+    MEMWB -.->|"FWD_WB"| EX
+    ID -.->|"uses_rs1 / uses_rs2"| HAZ["Hazard & Redirect Unit"]
+    EX -.->|"Branch / JAL / JALR / Trap / MRET"| HAZ
 ```
 
-### Pipeline Stage Partitioning
+### Core & SoC Features
 
-- **IF (Instruction Fetch):** 32-bit Program Counter (PC), PC+4 adder, branch/jump target multiplexer, and synchronous memory interface.
-- **ID (Instruction Decode):** 32-entry x 32-bit dual-read single-write register file with `x0` hardwired to zero, immediate decoder (I, S, B, U, J formats), and control logic generation.
-- **EX (Execute):** 32-bit ALU (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND), branch condition evaluator, operand bypass multiplexers, and target address generation.
-- **MEM (Memory Access):** Data memory stage supporting byte/halfword/word alignment, sign/zero extension (`LB`, `LH`, `LW`, `LBU`, `LHU`), and byte-enable strobe generation (`SB`, `SH`, `SW`).
-- **WB (Writeback):** Writeback multiplexer selecting ALU results, memory load data, or return link addresses (`PC+4`) for register file commit.
-
----
-
-## Hardware Hazard Resolution
-
-### 1. Data Forwarding Unit (Bypass Network)
-Data hazards caused by Read-After-Write (RAW) dependencies are resolved in hardware without inserting pipeline bubbles:
-
-| Hazard Condition | Active Detection Rule | Forwarding Action |
-| :--- | :--- | :--- |
-| **EX-to-EX Forwarding** | `(EX/MEM.rd == ID/EX.rs1/rs2) && (EX/MEM.RegWrite) && (!EX/MEM.MemRead) && (rd != 0)` | Forwards ALU result directly from `EX/MEM` to ALU operand inputs. |
-| **MEM-to-EX Forwarding** | `(MEM/WB.rd == ID/EX.rs1/rs2) && (MEM/WB.RegWrite) && (rd != 0)` | Forwards final writeback data from `MEM/WB` to ALU operand inputs. |
-| **MEM-Stage Store Bypass** | `(MEM/WB.rd == EX/MEM.rs2) && (MEM/WB.RegWrite) && (EX/MEM.MemWrite) && (rd != 0)` | Forwards writeback data to `dmem_wdata` for back-to-back load/store instructions. |
-
-### 2. Load-Use Hazard Interlock
-Because memory load data is available only after the MEM stage, dependent instructions following a load require a single-cycle stall bubble:
-- **Detection:** `(ID/EX.MemRead) && (ID/EX.rd != 0) && (((ID/EX.rd == IF/ID.rs1) && IF/ID.uses_rs1) || ((ID/EX.rd == IF/ID.rs2) && IF/ID.uses_rs2))`
-- **False Stall Elimination:** Instructions that do not read `rs1`/`rs2` (such as `LUI`, `AUIPC`, `JAL`) or instructions reading only `rs1` (I-type) are explicitly qualified with `uses_rs1` and `uses_rs2` decode flags.
-- **Hardware Action:**
-  1. Freezes the Program Counter (`pc_stall = 1`).
-  2. Freezes the IF/ID pipeline register (`if_id_stall = 1`).
-  3. Injects a single-cycle NOP bubble into the ID/EX pipeline register (`id_ex_flush = 1`).
-
-### 3. Control Hazards & Branch Redirection
-- Conditional branches (`BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`) and unconditional jumps (`JAL`, `JALR`) are resolved in the **Execute (EX)** stage.
-- On a taken branch or jump, a 2-cycle pipeline flush (`if_id_flush = 1`, `id_ex_flush = 1`) clears speculatively fetched instructions and redirects the PC to the target address.
+* **Full RV32I Base ISA + Strict Illegal Instruction Detection:** Every `funct7` and `funct3` field is checked in [`rtl/decode_stage.sv`](rtl/decode_stage.sv) so unsupported opcodes (e.g., RV32M `MUL`) trap cleanly instead of silently aliasing to `ADD`.
+* **Machine-Mode Privilege (`Zicsr` + Precise Traps):** Implemented in [`rtl/csr_unit.sv`](rtl/csr_unit.sv) and [`rtl/execute_stage.sv`](rtl/execute_stage.sv):
+  * Instructions: `CSRRW`, `CSRRS`, `CSRRC`, `CSRRWI`, `CSRRSI`, `CSRRCI`, `ECALL`, `EBREAK`, `MRET`, `FENCE`, `WFI`.
+  * CSRs: `mstatus`, `mie`, `mtvec` (Direct & Vectored), `mscratch`, `mepc`, `mcause`, `mtval`, `mip`, 64-bit `mcycle`/`mcycleh`, 64-bit `minstret`/`minstreth`, `mvendorid`, `marchid`, `mimpid`, `mhartid`.
+  * Traps: Instruction misaligned (`0`), illegal instruction (`2`), breakpoint (`3`), load misaligned (`4`), store misaligned (`6` — suppresses memory writes so stores never corrupt RAM), M-mode `ecall` (`11`), and CLINT machine timer interrupts (`0x8000_0007`).
+* **1-Cycle Synchronous Memory + Global Backpressure:**
+  * [`rtl/sync_ram.sv`](rtl/sync_ram.sv) models genuine 1-cycle synchronous dual-port FPGA Block RAM / ASIC SRAM read/write timing (zero combinational RAM reads).
+  * `imem_stall` and `dmem_stall` freeze all five pipeline stages cleanly for multi-cycle peripheral wait states without corrupting in-flight instructions or `minstret`.
+* **Memory-Mapped SoC ([`rtl/titan_soc.sv`](rtl/titan_soc.sv)):**
+  * `0x0000_0000 – 0x0000_3FFF`: 16 KB Dual-Port Synchronous RAM
+  * `0x1000_0000 – 0x1000_0008`: 8N1 Hardware [`rtl/uart_tx.sv`](rtl/uart_tx.sv) (TX data, busy status, baud divider)
+  * `0x2000_0000 – 0x2000_000F`: 64-bit [`rtl/clint_timer.sv`](rtl/clint_timer.sv) (`mtime` / `mtimecmp`)
+  * `0x3000_0000`: `TOHOST` verification exit register (`1` = PASS)
+  * `0x4000_0000`: 3-cycle wait-state scratchpad peripheral (exercises `dmem_stall`)
 
 ---
 
-## Directory Structure
+## Directory Layout
 
 ```text
 titan-rv32i/
-|-- Makefile                 # Simulation and regression runner
-|-- LICENSE                  # MIT License
-|-- README.md                # Architecture and simulation documentation
-|-- rtl/
-|   |-- rv32i_pkg.sv         # Global enums, opcodes, and pipeline types
-|   |-- rv32i_core.sv        # Top-level 5-stage pipelined processor core
-|   |-- fetch_stage.sv       # Stage 1: Program counter & branch redirection
-|   |-- if_id_reg.sv         # IF/ID pipeline register (with stall and flush)
-|   |-- decode_stage.sv      # Stage 2: Control decoder & immediate generator
-|   |-- reg_file.sv          # 32x32 general purpose register file
-|   |-- id_ex_reg.sv         # ID/EX pipeline register (with flush)
-|   |-- execute_stage.sv     # Stage 3: ALU, branch unit, forwarding multiplexers
-|   |-- alu.sv               # Synthesizable 32-bit arithmetic logic unit
-|   |-- branch_unit.sv       # Branch and jump condition evaluation
-|   |-- ex_mem_reg.sv        # EX/MEM pipeline register
-|   |-- memory_stage.sv      # Stage 4: Byte/halfword masking & sign-extension
-|   |-- mem_wb_reg.sv        # MEM/WB pipeline register
-|   |-- writeback_stage.sv   # Stage 5: Writeback multiplexer
-|   |-- hazard_unit.sv       # Load-use hazard detection unit
-|   `-- forwarding_unit.sv   # RAW data forwarding bypass unit
-|-- tb/
-|   |-- tb_rv32i_core.sv     # Testbench with retirement monitor and cycle counter
-|   `-- dmem_imem.sv         # Dual-port instruction and data memory model
-|-- tests/
-|   |-- program_basic.hex    # ALU arithmetic and immediate instruction test
-|   |-- program_hazards.hex  # Back-to-back RAW data forwarding test
-|   |-- program_load_use.hex # Load-use hazard 1-cycle stall interlock test
-|   |-- program_loop.hex     # Branch loop test (computes sum 1..9 = 45 in x10)
-|   |-- program_corner_cases.hex # Edge-case microarchitectural test suite
-|   `-- test_programs.py     # Assembler script to assemble test programs into hex
-`-- scripts/
-    |-- run_sim.sh           # Linux/macOS simulation shell script
-    |-- run_sim.ps1          # Windows PowerShell simulation runner
-    `-- view_wave.ps1        # GTKWave launcher for waveform inspection
+├── rtl/
+│   ├── rv32i_pkg.sv         # ISA opcodes, ALU/CSR enums, trap causes
+│   ├── titan_soc.sv         # SoC top: core + RAM + UART + CLINT + MMIO mux
+│   ├── rv32i_core.sv        # 5-stage RV32I + Zicsr core
+│   ├── fetch_stage.sv       # Registered IMem address & redirect mux
+│   ├── if_id_reg.sv         # IF/ID PC & valid-gating register
+│   ├── decode_stage.sv      # Strict decoder + rs1/rs2 usage flags
+│   ├── reg_file.sv          # 32x32 register file (x0 hardwired, WB bypass)
+│   ├── id_ex_reg.sv         # ID/EX pipeline register (stall/flush)
+│   ├── csr_unit.sv          # M-mode CSRs, trap entry/MRET, mcycle/minstret
+│   ├── execute_stage.sv     # ALU, branch unit, DMem request, trap resolver
+│   ├── alu.sv               # 32-bit combinational ALU
+│   ├── branch_unit.sv       # Signed/unsigned branch comparator & JAL/JALR
+│   ├── ex_mem_reg.sv        # EX/MEM pipeline register
+│   ├── memory_stage.sv      # Load byte/halfword alignment & sign extension
+│   ├── mem_wb_reg.sv        # MEM/WB pipeline register
+│   ├── writeback_stage.sv   # WB mux
+│   ├── hazard_unit.sv       # Load-use stall + redirect flush arbitration
+│   ├── forwarding_unit.sv   # EX/MEM (!load) & MEM/WB forwarding control
+│   ├── sync_ram.sv          # 16 KB 1-cycle synchronous dual-port RAM
+│   ├── uart_tx.sv           # Synthesizable 8N1 serial UART transmitter
+│   └── clint_timer.sv       # 64-bit mtime / mtimecmp timer interrupt unit
+├── tb/
+│   └── tb_rv32i_core.sv     # Self-checking TOHOST testbench + 8N1 UART RX + trace dump
+├── tests/
+│   ├── rv32i_asm.py         # Symbolic two-pass RV32I + Zicsr assembler
+│   ├── test_programs.py     # Directed & firmware test generator
+│   ├── diff_verify.py       # Golden Python RV32I ISS & differential fuzzer
+│   └── program_*.hex        # Self-checking test firmware images
+└── scripts/
+    ├── run_all.ps1          # Compiles (-g2012 -Wall), runs 5 directed suites + 15 fuzz seeds
+    ├── run_sim.ps1          # Runs a single named suite and writes waveform.vcd
+    └── view_wave.ps1        # Opens waveform.vcd in GTKWave
 ```
 
 ---
 
 ## Verification & Simulation
 
-### Prerequisites
-- **Icarus Verilog (`iverilog`)** v12+ with IEEE 1800-2012 support
-- **GTKWave** for inspecting waveform traces
-- `make` (Linux/macOS) or PowerShell (Windows)
+All verification suites terminate via hardware `TOHOST` checks, `UART` serial framing checks, and watchdog timeouts (failures invoke `$fatal(1)` and return a non-zero exit code).
 
-### Running Simulation
+### Run the Full Regression Suite
 
-#### Using Make (Linux/macOS/WSL)
-```bash
-# Run default test (branch loop)
-make sim
-
-# Run specific test suite
-make sim TEST=basic
-make sim TEST=hazards
-make sim TEST=load_use
-make sim TEST=loop
-make sim TEST=corner_cases
-
-# View waveforms in GTKWave
-make wave
-```
-
-#### Using PowerShell (Windows)
 ```powershell
-# Run basic arithmetic test
-.\scripts\run_sim.ps1 -Test basic
-
-# Run RAW data hazard forwarding test
-.\scripts\run_sim.ps1 -Test hazards
-
-# Run load-use interlock stall test
-.\scripts\run_sim.ps1 -Test load_use
-
-# Run loop test
-.\scripts\run_sim.ps1 -Test loop
-
-# Run corner case verification
-.\scripts\run_sim.ps1 -Test corner_cases
-
-# Open GTKWave
-.\scripts\view_wave.ps1
+.\scripts\run_all.ps1
 ```
 
-### Sample Simulation Output (`program_loop.hex`)
+This executes:
+1. **Clean compilation** via `iverilog -g2012 -Wall` (0 errors, 0 warnings).
+2. **5 Self-Checking Directed Firmware Suites:**
+   * `full_isa`: Exercises all 37 RV32I base instructions (`R/I/S/B/U/J` types, edge boundaries, `JALR` bit-0 masking, byte/halfword lanes, `x0` write immunity).
+   * `hazards_complete`: Back-to-back RAW forwarding (`EX->EX`, `MEM->EX`, `WB->ID`), load-use stalls on `ALU`/`BEQ`/`JALR`/`SW`, zero false-stall check on `LW -> LUI` via `mcycle`, and 3-cycle wait-state `dmem_stall` backpressure + `minstret` accuracy.
+   * `csr_traps`: `CSRRW/S/C/I`, read-only CSR protection, illegal instruction traps, `ECALL`, `EBREAK`, misaligned load/store/JALR traps, `MRET`, and live CLINT timer interrupts.
+   * `loop`: Branch loop correctness (`sum(1..9) == 45`).
+   * `uart_firmware`: Stack-based function calls computing `fib(10) = 55` and signed bubble sort in RAM, printing `"TITAN-RV32I OK FIB=55 SORT=-9,-1,0,3,7,12,42,99\n"` over `uart_tx_pin` verified by the testbench's behavioral 8N1 UART receiver.
+3. **Differential Verification (`diff_verify.py`):**
+   * Compares retired instructions (`PC`, `rd`, `wdata`, `wen`) 1-for-1 against an independent Golden Python RV32I Reference ISS across 15 randomized seeds (>5,000 dynamic instructions with dense hazards, loads/stores with signed offsets, and random branches/jumps).
 
-```text
-=================================================================
-   TITAN-RV32I: 5-Stage Pipelined RISC-V Verification Suite      
-=================================================================
-[TB] Reset de-asserted. Processor running at 100 MHz...
-[T=065000 ns | Cycle 0004] RETIRE: PC=0x00000000 | x01 <= 0x00000001 (1)
-[T=075000 ns | Cycle 0005] RETIRE: PC=0x00000004 | x02 <= 0x0000000a (10)
-[T=085000 ns | Cycle 0006] RETIRE: PC=0x00000008 | x10 <= 0x00000000 (0)
-[T=095000 ns | Cycle 0007] RETIRE: PC=0x0000000c | x10 <= 0x00000001 (1)
-[T=105000 ns | Cycle 0008] RETIRE: PC=0x00000010 | x01 <= 0x00000002 (2)
-...
-[T=495000 ns | Cycle 0047] RETIRE: PC=0x0000000c | x10 <= 0x0000002d (45)
-[T=505000 ns | Cycle 0048] RETIRE: PC=0x00000010 | x01 <= 0x0000000a (10)
+### Run a Single Suite (with Waveform Capture)
 
-=================================================================
-                EXECUTION SUMMARY & BENCHMARKS                   
-=================================================================
-Total Simulated Cycles:     500
-Total Instructions Retired: 48
-Instructions Per Cycle:     0.096 IPC
-
-Final Register Dump:
-  x01 (i / counter)  = 10 (0x0000000a)
-  x02 (loop limit)   = 10 (0x0000000a)
-  x10 (accumulator)  = 45 (0x0000002d)   <-- PASS (Sum of 1 to 9)
-=================================================================
+```powershell
+.\scripts\run_sim.ps1 -Test uart_firmware -ExpectUart "TITAN-RV32I OK FIB=55 SORT=-9,-1,0,3,7,12,42,99`n"
+.\scripts\view_wave.ps1
 ```
 
 ---
 
-## Synthesis & Implementation
+## Current Limitations & Honest Status
 
-- **Language Standard:** IEEE 1800-2012 SystemVerilog.
-- **Design Partitioning:** Fully synchronous registered boundaries between stages. Combinational logic is cleanly contained within `always_comb` blocks.
-- **Clock & Reset:** Single clock domain with active-low asynchronous reset (`rst_n`), compatible with FPGA reset topologies and ASIC standard cell libraries.
-- **Target Synthesizers:** Compatible with Synopsys Design Compiler, Cadence Genus, Vivado Synthesis, and open-source flows (Yosys / OpenLane).
+* **Synthesis / Timing Closure:** Not yet run. No Vivado, Quartus, or Yosys/OpenLane synthesis, LUT/FF area report, or post-route `Fmax` static timing number is claimed here until physically executed on vendor EDA tools.
+* **Privilege / ISA Scope:** Machine-mode `RV32I` + `Zicsr` only (no Supervisor/User modes, no MMU, no `M`/`A`/`F`/`C` extensions). `FENCE` and `WFI` execute as in-order NOPs.
+* **RISC-V Official `riscv-tests` ELFs:** Traps/CSRs and `TOHOST` are wired cleanly to support ELF compliance flows, but running upstream `riscv-tests` requires a `riscv32-unknown-elf-gcc` cross-compiler toolchain not bundled in this repo.

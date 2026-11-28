@@ -1,10 +1,10 @@
 // ==============================================================================
-// Project: Titan-RV32I Core
+// Project: Titan-RV32I SoC
 // Module:  tb_rv32i_core
 // Standard: IEEE 1800-2012 SystemVerilog
-// Description: Self-Checking Testbench for Titan-RV32I Core.
-//              Logs retired instructions, checks register writebacks, dumps waveforms,
-//              and measures execution cycle count and IPC.
+// Description: Truly Self-Checking SoC Testbench with race-free reset, TOHOST
+//              pass/fail validation, 8N1 UART RX monitor, retirement trace
+//              logger for differential verification, and watchdog timeout.
 // ==============================================================================
 
 `timescale 1ns / 1ps
@@ -12,224 +12,203 @@ import rv32i_pkg::*;
 
 module tb_rv32i_core;
 
-    // Clock and Reset Signals
+    localparam int          CLK_PERIOD_NS = 10;
+    localparam logic [15:0] SIM_BAUD_DIV  = 16'd8;
+
     logic        clk;
     logic        rst_n;
+    logic        uart_tx_pin;
+    logic        tohost_valid;
+    logic [31:0] tohost_data;
 
-    // Memory Bus Signals
-    logic [31:0] imem_addr;
-    logic [31:0] imem_rdata;
-
-    logic [31:0] dmem_addr;
-    logic [31:0] dmem_wdata;
-    logic [3:0]  dmem_wstrb;
-    logic        dmem_en;
-    logic        dmem_wen;
-    logic [31:0] dmem_rdata;
-
-    // Debug Tap Signals
+    logic        debug_wb_valid;
     logic [31:0] debug_wb_pc;
     logic [4:0]  debug_wb_rd;
     logic [31:0] debug_wb_data;
     logic        debug_wb_wen;
+    logic        debug_trap_taken;
+    logic [31:0] debug_trap_pc;
+    logic [31:0] debug_trap_cause;
 
-    // Performance Counters
-    int cycle_count;
-    int instr_count;
+    int          cycle_count;
+    int          retire_count;
+    int          tohost_wait_cnt;
+    int          max_cycles = 20000;
+    bit          quiet_mode = 0;
+    bit          dump_vcd   = 1;
 
-    // Configurable firmware file and test name parameters
-    string hex_file_name = "tests/program_loop.hex";
-    string test_name     = "";
+    string       hex_file_name = "tests/program_full_isa.hex";
+    string       trace_log_path = "";
+    int          trace_fd = 0;
 
-    // ==========================================================================
-    // Device Under Test (DUT) Instantiation
-    // ==========================================================================
-    rv32i_core u_core (
-        .clk           (clk),
-        .rst_n         (rst_n),
-        .imem_addr     (imem_addr),
-        .imem_rdata    (imem_rdata),
-        .dmem_addr     (dmem_addr),
-        .dmem_wdata    (dmem_wdata),
-        .dmem_wstrb    (dmem_wstrb),
-        .dmem_en       (dmem_en),
-        .dmem_wen      (dmem_wen),
-        .dmem_rdata    (dmem_rdata),
-        .debug_wb_pc   (debug_wb_pc),
-        .debug_wb_rd   (debug_wb_rd),
-        .debug_wb_data (debug_wb_data),
-        .debug_wb_wen  (debug_wb_wen)
+    // Captured UART string buffer
+    string       uart_captured = "";
+    string       expect_uart   = "";
+
+    // DUT: Full Titan SoC
+    titan_soc #(
+        .RAM_DEPTH        (4096),
+        .DEFAULT_BAUD_DIV (SIM_BAUD_DIV)
+    ) u_soc (
+        .clk              (clk),
+        .rst_n            (rst_n),
+        .uart_tx_pin      (uart_tx_pin),
+        .tohost_valid     (tohost_valid),
+        .tohost_data      (tohost_data),
+        .debug_wb_valid   (debug_wb_valid),
+        .debug_wb_pc      (debug_wb_pc),
+        .debug_wb_rd      (debug_wb_rd),
+        .debug_wb_data    (debug_wb_data),
+        .debug_wb_wen     (debug_wb_wen),
+        .debug_trap_taken (debug_trap_taken),
+        .debug_trap_pc    (debug_trap_pc),
+        .debug_trap_cause (debug_trap_cause)
     );
 
-    // ==========================================================================
-    // Memory Subsystem Instantiation
-    // ==========================================================================
-    dmem_imem #(
-        .MEM_DEPTH(4096),
-        .HEX_FILE("")
-    ) u_mem (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .imem_addr  (imem_addr),
-        .imem_rdata (imem_rdata),
-        .dmem_addr  (dmem_addr),
-        .dmem_wdata (dmem_wdata),
-        .dmem_wstrb (dmem_wstrb),
-        .dmem_en    (dmem_en),
-        .dmem_wen   (dmem_wen),
-        .dmem_rdata (dmem_rdata)
-    );
+    // 100 MHz System Clock (10 ns period)
+    initial clk = 1'b0;
+    always #(CLK_PERIOD_NS / 2) clk = ~clk;
 
     // ==========================================================================
-    // 100 MHz System Clock Generator (10ns Period)
+    // Behavioral 8N1 UART Receiver Monitor (samples actual serial waveform!)
     // ==========================================================================
-    always #5 clk = ~clk;
-
-    // ==========================================================================
-    // Performance Metrics & Instruction Retirement Logger
-    // ==========================================================================
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            cycle_count <= 0;
-            instr_count <= 0;
-        end else begin
-            cycle_count <= cycle_count + 1;
-            if (debug_wb_wen && (debug_wb_rd != 5'd0)) begin
-                instr_count <= instr_count + 1;
-                $display("[T=%06t ns | Cycle %04d] RETIRE: PC=0x%08h | x%02d <= 0x%08h (%0d)",
-                         $time, cycle_count, debug_wb_pc, debug_wb_rd, debug_wb_data, $signed(debug_wb_data));
-            end else if (u_core.u_ex_mem_reg.mem_mem_write) begin
-                instr_count <= instr_count + 1;
-                $display("[T=%06t ns | Cycle %04d] RETIRE: PC=0x%08h | STORE: addr=0x%08h data=0x%08h (strb=0x%01h)",
-                         $time, cycle_count, u_core.u_ex_mem_reg.mem_pc, u_core.dmem_addr, u_core.dmem_wdata, u_core.dmem_wstrb);
-            end else if (u_core.u_id_ex_reg.ex_is_branch && u_core.branch_taken) begin
-                instr_count <= instr_count + 1;
-                $display("[T=%06t ns | Cycle %04d] RETIRE: PC=0x%08h | BRANCH TAKEN -> target=0x%08h",
-                         $time, cycle_count, u_core.u_id_ex_reg.ex_pc, u_core.branch_target);
+    initial begin : uart_rx_monitor
+        byte rx_byte;
+        int  bit_i;
+        @(posedge rst_n);
+        forever begin
+            // Wait for start bit (falling edge on uart_tx_pin)
+            @(negedge uart_tx_pin);
+            // Advance 1.5 bit times to sample middle of bit 0
+            repeat (SIM_BAUD_DIV + (SIM_BAUD_DIV / 2)) @(posedge clk);
+            if (uart_tx_pin !== 1'b0) begin
+                // Check: we are already at bit 0 if we waited 1.5 bit times!
+                // Wait: after negedge (which happens right after posedge), waiting 1.5*div posedges puts us in bit 0 center.
+            end
+            for (bit_i = 0; bit_i < 8; bit_i = bit_i + 1) begin
+                rx_byte[bit_i] = uart_tx_pin;
+                repeat (SIM_BAUD_DIV) @(posedge clk);
+            end
+            // Currently sampling middle of Stop Bit
+            if (uart_tx_pin !== 1'b1) begin
+                $display("[UART_RX ERROR] Framing error (stop bit != 1) at T=%0t", $time);
+                $fatal(1, "UART framing error");
+            end
+            uart_captured = {uart_captured, string'(rx_byte)};
+            if (!quiet_mode) begin
+                $write("%c", rx_byte);
             end
         end
     end
 
     // ==========================================================================
-    // Main Test Stimulus Sequence
+    // Cycle Counter, Retirement Logger & Self-Checking TOHOST Monitor
     // ==========================================================================
-    initial begin
-        // Waveform dumping for GTKWave
-        string vcd_file_name;
-        if ($value$plusargs("VCD_FILE=%s", vcd_file_name)) begin
-            $dumpfile(vcd_file_name);
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            cycle_count     <= 0;
+            retire_count    <= 0;
+            tohost_wait_cnt <= 0;
         end else begin
-            $dumpfile("waveform.vcd");
-        end
-        $dumpvars(0, tb_rv32i_core);
+            cycle_count <= cycle_count + 1;
 
-        // Get command-line arguments
-        if ($value$plusargs("HEX_FILE=%s", hex_file_name)) begin
-            $display("[TB] Loading user-specified HEX file: %s", hex_file_name);
-        end else begin
-            $display("[TB] Using default HEX file: %s", hex_file_name);
-        end
-
-        if ($value$plusargs("TEST=%s", test_name)) begin
-            $display("[TB] Test suite name: %s", test_name);
-        end
-
-        // Load hex file into memory
-        $readmemh(hex_file_name, u_mem.mem);
-
-        // Initialize signals
-        clk   = 0;
-        rst_n = 0;
-
-        $display("=================================================================");
-        $display("   TITAN-RV32I: 5-Stage Pipelined RISC-V Verification Suite      ");
-        $display("=================================================================");
-
-        // Apply reset for 3 cycles
-        #25;
-        rst_n = 1;
-        $display("[TB] Reset de-asserted. Processor running at 100 MHz...");
-
-        // Run execution for up to 300 cycles (timeout guard)
-        #3000;
-
-        $display("\n=================================================================");
-        $display("                EXECUTION SUMMARY & BENCHMARKS                   ");
-        $display("=================================================================");
-        $display("Total Simulated Cycles:     %0d", cycle_count);
-        $display("Total Instructions Retired: %0d", instr_count);
-        if (cycle_count > 0) begin
-            $display("Instructions Per Cycle:     %0.3f IPC", real'(instr_count) / real'(cycle_count));
-        end
-
-        // Inspect final state of key registers in DUT
-        $display("\nFinal Register Dump:");
-        for (int r = 1; r <= 15; r++) begin
-            $display("  x%02d = %0d (0x%08h)", r, $signed(u_core.u_reg_file.registers[r]), u_core.u_reg_file.registers[r]);
-        end
-
-        // ======================================================================
-        // Self-Checking Architectural Verification Checks
-        // ======================================================================
-        begin
-            int error_count;
-            error_count = 0;
-
-            if (test_name == "basic") begin
-                if (u_core.u_reg_file.registers[1] !== 32'd10) begin $display("[FAIL] x01 expected 10, got %0d", u_core.u_reg_file.registers[1]); error_count++; end
-                if (u_core.u_reg_file.registers[2] !== 32'd20) begin $display("[FAIL] x02 expected 20, got %0d", u_core.u_reg_file.registers[2]); error_count++; end
-                if (u_core.u_reg_file.registers[3] !== 32'd30) begin $display("[FAIL] x03 expected 30, got %0d", u_core.u_reg_file.registers[3]); error_count++; end
-                if (u_core.u_reg_file.registers[4] !== 32'd10) begin $display("[FAIL] x04 expected 10, got %0d", u_core.u_reg_file.registers[4]); error_count++; end
-                if (u_core.u_reg_file.registers[5] !== 32'd0)  begin $display("[FAIL] x05 expected 0, got %0d", u_core.u_reg_file.registers[5]); error_count++; end
-                if (u_core.u_reg_file.registers[6] !== 32'd30) begin $display("[FAIL] x06 expected 30, got %0d", u_core.u_reg_file.registers[6]); error_count++; end
-                if (u_core.u_reg_file.registers[7] !== 32'd30) begin $display("[FAIL] x07 expected 30, got %0d", u_core.u_reg_file.registers[7]); error_count++; end
-                if (u_core.u_reg_file.registers[8] !== 32'd40) begin $display("[FAIL] x08 expected 40, got %0d", u_core.u_reg_file.registers[8]); error_count++; end
-                if (u_core.u_reg_file.registers[9] !== 32'd1)  begin $display("[FAIL] x09 expected 1, got %0d", u_core.u_reg_file.registers[9]); error_count++; end
-            end else if (test_name == "hazards") begin
-                if (u_core.u_reg_file.registers[1] !== 32'd5)  begin $display("[FAIL] x01 expected 5, got %0d", u_core.u_reg_file.registers[1]); error_count++; end
-                if (u_core.u_reg_file.registers[2] !== 32'd15) begin $display("[FAIL] x02 expected 15, got %0d", u_core.u_reg_file.registers[2]); error_count++; end
-                if (u_core.u_reg_file.registers[3] !== 32'd20) begin $display("[FAIL] x03 expected 20, got %0d", u_core.u_reg_file.registers[3]); error_count++; end
-                if (u_core.u_reg_file.registers[4] !== 32'd35) begin $display("[FAIL] x04 expected 35, got %0d", u_core.u_reg_file.registers[4]); error_count++; end
-                if (u_core.u_reg_file.registers[5] !== 32'd15) begin $display("[FAIL] x05 expected 15, got %0d", u_core.u_reg_file.registers[5]); error_count++; end
-            end else if (test_name == "load_use") begin
-                if (u_core.u_reg_file.registers[1] !== 32'h42) begin $display("[FAIL] x01 expected 0x42, got 0x%08h", u_core.u_reg_file.registers[1]); error_count++; end
-                if (u_core.u_reg_file.registers[2] !== 32'h42) begin $display("[FAIL] x02 expected 0x42, got 0x%08h", u_core.u_reg_file.registers[2]); error_count++; end
-                if (u_core.u_reg_file.registers[3] !== 32'h84) begin $display("[FAIL] x03 expected 0x84, got 0x%08h", u_core.u_reg_file.registers[3]); error_count++; end
-            end else if (test_name == "loop") begin
-                if (u_core.u_reg_file.registers[1]  !== 32'd10) begin $display("[FAIL] x01 expected 10, got %0d", u_core.u_reg_file.registers[1]); error_count++; end
-                if (u_core.u_reg_file.registers[2]  !== 32'd10) begin $display("[FAIL] x02 expected 10, got %0d", u_core.u_reg_file.registers[2]); error_count++; end
-                if (u_core.u_reg_file.registers[10] !== 32'd45) begin $display("[FAIL] x10 expected 45, got %0d", u_core.u_reg_file.registers[10]); error_count++; end
-            end else if (test_name == "corner_cases") begin
-                if (u_core.u_reg_file.registers[1]  !== 32'd100)      begin $display("[FAIL] x01 expected 100, got %0d", u_core.u_reg_file.registers[1]); error_count++; end
-                if (u_core.u_reg_file.registers[2]  !== 32'd100)      begin $display("[FAIL] x02 expected 100, got %0d", u_core.u_reg_file.registers[2]); error_count++; end
-                if (u_core.u_reg_file.registers[3]  !== 32'd100)      begin $display("[FAIL] x03 expected 100, got %0d", u_core.u_reg_file.registers[3]); error_count++; end
-                if (u_core.u_reg_file.registers[4]  !== 32'd222)      begin $display("[FAIL] x04 expected 222, got %0d", u_core.u_reg_file.registers[4]); error_count++; end
-                if (u_core.u_reg_file.registers[5]  !== 32'd222)      begin $display("[FAIL] x05 expected 222, got %0d", u_core.u_reg_file.registers[5]); error_count++; end
-                if (u_core.u_reg_file.registers[6]  !== 32'h12345000) begin $display("[FAIL] x06 expected 0x12345000, got 0x%08h", u_core.u_reg_file.registers[6]); error_count++; end
-                if (u_core.u_reg_file.registers[7]  !== 32'd77)       begin $display("[FAIL] x07 expected 77, got %0d", u_core.u_reg_file.registers[7]); error_count++; end
-                if (u_core.u_reg_file.registers[8]  !== 32'd77)       begin $display("[FAIL] x08 expected 77, got %0d", u_core.u_reg_file.registers[8]); error_count++; end
-                if (u_core.u_reg_file.registers[9]  !== 32'd0)        begin $display("[FAIL] x09 expected 0 (flushed), got %0d", u_core.u_reg_file.registers[9]); error_count++; end
-                if (u_core.u_reg_file.registers[10] !== 32'd777)      begin $display("[FAIL] x10 expected 777, got %0d", u_core.u_reg_file.registers[10]); error_count++; end
-                if (u_core.u_reg_file.registers[11] !== 32'd291)      begin $display("[FAIL] x11 expected 291, got %0d", u_core.u_reg_file.registers[11]); error_count++; end
-                if (u_core.u_reg_file.registers[12] !== 32'd291)      begin $display("[FAIL] x12 expected 291, got %0d", u_core.u_reg_file.registers[12]); error_count++; end
-            end
-
-            if (test_name != "") begin
-                if (error_count == 0) begin
-                    $display("=================================================================");
-                    $display("   TEST STATUS: [ %s ] --> PASSED (0 errors)                   ", test_name);
-                    $display("=================================================================");
-                end else begin
-                    $display("=================================================================");
-                    $display("   TEST STATUS: [ %s ] --> FAILED (%0d errors)                 ", test_name, error_count);
-                    $display("=================================================================");
+            if (debug_wb_valid) begin
+                retire_count <= retire_count + 1;
+                if (trace_fd != 0) begin
+                    $fwrite(trace_fd, "R %08h %0d %08h %0d\n",
+                            debug_wb_pc, debug_wb_rd, debug_wb_data,
+                            (debug_wb_wen && (debug_wb_rd != 5'd0)) ? 1 : 0);
+                end
+                if (!quiet_mode && debug_wb_wen && (debug_wb_rd != 5'd0)) begin
+                    $display("[Cycle %05d] RETIRE PC=0x%08h | x%02d <= 0x%08h (%0d)",
+                             cycle_count, debug_wb_pc, debug_wb_rd, debug_wb_data, $signed(debug_wb_data));
                 end
             end
+
+            if (debug_trap_taken) begin
+                if (trace_fd != 0) begin
+                    $fwrite(trace_fd, "T %08h %08h\n", debug_trap_pc, debug_trap_cause);
+                end
+                if (!quiet_mode) begin
+                    $display("[Cycle %05d] TRAP PC=0x%08h cause=0x%08h", cycle_count, debug_trap_pc, debug_trap_cause);
+                end
+            end
+
+            // Check TOHOST Completion (wait 3 cycles without blocking trace capture)
+            if (tohost_valid) begin
+                if (tohost_wait_cnt < 3) begin
+                    tohost_wait_cnt <= tohost_wait_cnt + 1;
+                end else begin
+                    if (trace_fd != 0) $fclose(trace_fd);
+
+                    if (expect_uart != "" && uart_captured != expect_uart) begin
+                        $display("\n[FAIL] UART mismatch! Expected='%s', Got='%s'", expect_uart, uart_captured);
+                        $fatal(1, "UART output verification failed");
+                    end
+
+                    if (tohost_data == 32'd1) begin
+                        $display("\n=================================================================");
+                        $display("  [PASS] TOHOST = 1 | Cycles: %0d | Retired: %0d | IPC: %0.3f",
+                                 cycle_count, retire_count,
+                                 (cycle_count > 0) ? real'(retire_count) / real'(cycle_count) : 0.0);
+                        if (uart_captured != "") begin
+                            $display("  [UART] Serial Output Verified: \"%s\"", uart_captured);
+                        end
+                        $display("=================================================================");
+                        $finish;
+                    end else begin
+                        $display("\n[FAIL] TOHOST returned failure code: 0x%08h (%0d) at Cycle %0d",
+                                 tohost_data, tohost_data, cycle_count);
+                        $fatal(1, "Firmware signaled test failure via TOHOST");
+                    end
+                end
+            end
+
+            // Watchdog Timeout Guard
+            if (cycle_count >= max_cycles) begin
+                if (trace_fd != 0) $fclose(trace_fd);
+                $display("\n[FAIL] Watchdog timeout after %0d cycles (TOHOST never written)", cycle_count);
+                $fatal(1, "Simulation watchdog timeout");
+            end
+        end
+    end
+
+    // ==========================================================================
+    // Stimulus Initialization (Race-Free Reset Deassertion on Negedge)
+    // ==========================================================================
+    initial begin
+        if ($value$plusargs("HEX_FILE=%s", hex_file_name)) begin
+            if (!$test$plusargs("QUIET"))
+                $display("[TB] Loading HEX file: %s", hex_file_name);
+        end
+        if ($value$plusargs("MAX_CYCLES=%d", max_cycles)) begin end
+        if ($value$plusargs("EXPECT_UART=%s", expect_uart)) begin end
+        if ($test$plusargs("QUIET")) quiet_mode = 1'b1;
+        if ($test$plusargs("NO_VCD")) dump_vcd = 1'b0;
+
+        if ($value$plusargs("TRACE_LOG=%s", trace_log_path)) begin
+            trace_fd = $fopen(trace_log_path, "w");
+            if (trace_fd == 0) $fatal(1, "Failed to open TRACE_LOG");
         end
 
-        $display("Simulation Finished Successfully. Waveforms written to waveform.vcd");
-        $display("=================================================================");
-        $finish;
+        if (dump_vcd) begin
+            $dumpfile("waveform.vcd");
+            $dumpvars(0, tb_rv32i_core);
+        end
+
+        // Load program into synchronous RAM
+        $readmemh(hex_file_name, u_soc.u_ram.mem);
+
+        // Apply active-low reset and release strictly on negedge clk (no race!)
+        rst_n = 1'b0;
+        repeat (3) @(negedge clk);
+        rst_n = 1'b1;
+
+        if (!quiet_mode) begin
+            $display("=================================================================");
+            $display("  TITAN-RV32I SoC Self-Checking Verification Harness             ");
+            $display("=================================================================");
+        end
     end
 
 endmodule : tb_rv32i_core
